@@ -8,10 +8,10 @@
 而**不需要开启离线模式**（`online-mode=false`）。适用于你想让 LittleSkin /
 自建 authlib-injector 玩家与正版玩家同服的场景。
 
-这是**纯版**：只包含「多账户登录兼容」核心能力，**不含** QQ 绑定验证码门禁
-（mcverify）。如果你还需要「进服验证码 + QQ 群放行」的门禁，请看联合版
-[`mc-multilogin-verify-plugin`](https://github.com/ssc2991lyh/mc-multilogin-verify-plugin)
-（内置 mcverify 转发能力）。
+本插件**只做多账户登录兼容**，不含任何进服门禁（QQ 验证码 / 群放行）。
+需要门禁请另行安装独立项目 [`mc-verify-plugin`](https://github.com/ssc2991lyh/mc-verify-plugin)
+（独立包 `net.wifil.mcverify`，指令 `/mcverify`）。两者是**两条互不捆绑的独立项目线**，
+各装各的，互不依赖，不存在「联合版」。
 
 ## 特性
 
