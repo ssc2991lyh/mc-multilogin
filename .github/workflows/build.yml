@@ -41,3 +41,32 @@ jobs:
         with:
           name: Artifacts
           path: build/libs/
+
+  compat-matrix:
+    # 多版本 API 编译矩阵：同一份源码分别对着 26.1.2 / 26.2 / 26.3 / 26.4 的 paper-api 编一遍，
+    # 在启动服务端之前先把「API 层跨版本断裂」抓出来。
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v4
+
+      - name: setup jdk
+        uses: actions/setup-java@v4
+        with:
+          java-version: "25"
+          distribution: "temurin"
+
+      - name: fetch paper-api jars
+        run: |
+          mkdir -p _api
+          for v in 26.1.2.build.74-stable 26.2.build.135-stable 26.3.build.271-stable 26.4.build.61-alpha; do
+            curl -fsSL -o "_api/paper-api-$v.jar" \
+              "https://repo.papermc.io/repository/maven-public/io/papermc/paper/paper-api/$v/paper-api-$v.jar"
+          done
+
+      - name: fetch compile deps
+        run: python3 tools/fetch-deps.py deps
+
+      - name: compile against each api
+        run: python3 tools/build-matrix.py --apis _api
+

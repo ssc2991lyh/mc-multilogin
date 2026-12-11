@@ -136,6 +136,30 @@ python tools/build-local.py       # javac --release 8 + jar + 校验 major=52
 - 编译目标从 paper-api `26.1.2` 抬到 `26.3.build.271`；`/multilogin status` 与启动日志
   会打印实际使用的会话接口类型。
 
+## 兼容矩阵（实测）
+
+> 测法：官方 Purpur jar 起真实服务端，插件放入 `plugins/`，`online-mode=false`，
+> `config.yml` 填一个 `api-url` 触发接管，看启动日志里「登录拦截已安装」与「Netty 注入」两行。
+
+| 服务端 | MC 版本 | authlib | 会话接口 | 结果 |
+| --- | --- | --- | --- | --- |
+| Purpur | 26.1.2 | 7.0.63 | `MinecraftSessionService` | ✅ 代理装上 + Netty 注入 1 通道 |
+| Purpur | 26.2 | 9.0.75 | `MinecraftSessionService` | ✅ 同上 |
+| Purpur | 26.3 | 10.0.77 | `SessionService`（改名） | ✅ 同上 |
+| Purpur | 26.4 | 13.0.85 | `SessionService` | ✅ 同上 |
+
+编译层面（`tools/build-matrix.py`，同一份源码对四个 API 各编一次）：
+
+| paper-api | 26.1.2 `build.74-stable` | 26.2 `build.135-stable` | 26.3 `build.271-stable` | 26.4 `build.61-alpha` |
+| --- | --- | --- | --- | --- |
+| 结果 | ✅ 31 class | ✅ 31 class | ✅ 31 class | ✅ 31 class |
+
+其它服务端的现实情况（2026-12 查证）：
+
+- **Arclight**：上游可下载的最新线是 `Dipper` = **26.1.2**；26.3 的源码在 `CelestialSpring` 分支尚未发 jar；26.2 / 26.4 无构建。混合服侧待用 26.1.2 实机验证。
+- **Leaves**：最新只到 **1.21.11**，没有 26.x 版本，无法在 26.x 上验证。
+- **Paper API 26.4**：目前只有 alpha（无 stable），Purpur 26.4 已可用。
+
 ## 开源协议
 
 本项目以 **GNU Affero General Public License v3.0 (AGPL-3.0)** 发布，详见
