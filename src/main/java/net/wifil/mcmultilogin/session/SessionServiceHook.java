@@ -1,8 +1,10 @@
 package net.wifil.mcmultilogin.session;
 
 import net.wifil.mcmultilogin.MultiLoginPlugin;
+import net.wifil.mcmultilogin.compat.AuthlibBridge;
 import net.wifil.mcmultilogin.compat.ServerBridge;
 
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.LinkedHashSet;
@@ -46,10 +48,19 @@ public final class SessionServiceHook {
             return true;
         }
 
-        // 1. authlib 的 MinecraftSessionService 接口
+        // 1. authlib 的会话服务接口：SessionService（10.x+）或 MinecraftSessionService（≤7.x），
+        //    名字都对不上时 ServerBridge 会按「谁声明了 hasJoinedServer」自动识别。
         Class<?> serviceClass = ServerBridge.sessionServiceClass();
         if (serviceClass == null) {
-            logger().warning("[MultiLogin] 找不到 MinecraftSessionService 接口，authlib 结构异常，放弃安装登录拦截。"
+            logger().warning("[MultiLogin] 找不到会话服务接口（SessionService / MinecraftSessionService 均不可用，"
+                    + "结构反推也失败），放弃安装登录拦截。 环境：" + describeEnvironmentSafely());
+            return false;
+        }
+
+        // 1.5 动态代理只能代理接口。若结构反推拿到的是具体类，从它的接口里挑一个能代理的。
+        serviceClass = toProxyableInterface(serviceClass);
+        if (serviceClass == null) {
+            logger().warning("[MultiLogin] 会话服务类型不是接口、也找不到可代理的父接口，放弃安装登录拦截。"
                     + " 环境：" + describeEnvironmentSafely());
             return false;
         }
@@ -57,8 +68,8 @@ public final class SessionServiceHook {
         // 2. 服务器当前持有的实例
         Object original = ServerBridge.currentSessionService();
         if (original == null) {
-            logger().warning("[MultiLogin] 取不到服务器当前的 MinecraftSessionService 实例，放弃安装登录拦截。"
-                    + " 环境：" + describeEnvironmentSafely());
+            logger().warning("[MultiLogin] 取不到服务器当前的会话服务实例（" + serviceClass.getName()
+                    + "），放弃安装登录拦截。 环境：" + describeEnvironmentSafely());
             return false;
         }
 
@@ -97,6 +108,7 @@ public final class SessionServiceHook {
         proxiedImplName = original.getClass().getName();
         proxiedInterfaceCount = proxy.getClass().getInterfaces().length;
         logger().info("[MultiLogin] 登录拦截已安装：代理实现类 " + proxiedImplName
+                + "，接口 " + serviceClass.getName()
                 + "，共实现 " + proxiedInterfaceCount + " 个接口。");
         return true;
     }
@@ -205,6 +217,50 @@ public final class SessionServiceHook {
             logger().warning("[MultiLogin] 最小化代理也创建失败：" + t);
             return null;
         }
+    }
+
+    /**
+     * 确保拿到的是<b>接口</b> —— {@link Proxy#newProxyInstance} 只能代理接口。
+     *
+     * <p>正常路径下 {@link ServerBridge#sessionServiceClass()} 返回的就是接口；
+     * 只有在「按名字找不到、按结构反推」且字段声明成具体类的极端情况下，
+     * 才会拿到类。此时从它的父接口链里挑一个声明了 {@code hasJoinedServer} 的，
+     * 挑不到就返回 null，由调用方放弃安装（宁可不装，也不要装个会 ClassCastException 的代理）。</p>
+     */
+    private static Class<?> toProxyableInterface(Class<?> type) {
+        if (type == null) {
+            return null;
+        }
+        if (type.isInterface()) {
+            return type;
+        }
+        Set<Class<?>> candidates = new LinkedHashSet<Class<?>>();
+        Class<?> current = type;
+        while (current != null && current != Object.class) {
+            addInterfaces(current.getInterfaces(), candidates);
+            current = current.getSuperclass();
+        }
+        for (Class<?> itf : candidates) {
+            if (declaresHasJoinedServer(itf)) {
+                return itf;
+            }
+        }
+        return null;
+    }
+
+    /** 某个接口是否声明了 {@code hasJoinedServer}（判定标准与运行时一致，只看方法名）。 */
+    private static boolean declaresHasJoinedServer(Class<?> itf) {
+        try {
+            Method[] methods = itf.getMethods();
+            for (int i = 0; i < methods.length; i++) {
+                if (AuthlibBridge.isHasJoinedServer(methods[i])) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignore) {
+            // 读不到就当没有
+        }
+        return false;
     }
 
     /**

@@ -26,9 +26,11 @@ import java.util.concurrent.ConcurrentMap;
  * <pre>
  * MinecraftServer:
  *   protected final net.minecraft.server.Services services;   // 普通类的 final 字段，可反射写
- * Services（是 record！6 个实例字段）:
- *   sessionService / servicesKeySet / profileRepository / nameToIdCache / profileResolver / paper
- *   构造器：5 参（无 paper）与 6 参（含 paper）
+ * Services（是 record！）:
+ *   MC 26.1.2: 6 个实例字段，sessionService / servicesKeySet / profileRepository / nameToIdCache / profileResolver / paper
+ *              构造器 5 参（无 paper）与 6 参（含 paper）
+ *   MC 26.3:   5 个实例字段，sessionService 的类型变成 authlib 10.x 的
+ *              com.mojang.authlib.minecraft.SessionService（原名 MinecraftSessionService 已删除）
  * ServerConnectionListener:
  *   private final List&lt;io.netty.channel.ChannelFuture&gt; channels;   // 注意是 ChannelFuture
  *   private final List&lt;net.minecraft.network.Connection&gt; connections;
@@ -37,9 +39,37 @@ import java.util.concurrent.ConcurrentMap;
  */
 public final class ServerBridge {
 
-    private static final String SESSION_SERVICE_CLASS = "com.mojang.authlib.minecraft.MinecraftSessionService";
+    /**
+     * 会话服务接口的候选全名（新 → 旧）。
+     *
+     * <p>authlib 10.x（MC 26.3 起）把这个接口从 {@code MinecraftSessionService}
+     * <b>改名</b>成 {@code SessionService}，老名字被直接删除（没有留弃用别名），
+     * 所以只写一个名字必然在 26.3 上扑空 —— 现场日志就是这句：
+     * 「找不到 com.mojang.authlib.minecraft.MinecraftSessionService，authlib 结构异常」。</p>
+     *
+     * <p>实测依据（authlib-10.0.77 / MC 26.3，用 javap 逐个确认）：
+     * <pre>
+     * com.mojang.authlib.minecraft.SessionService（接口）
+     *   ProfileResult hasJoinedServer(String, String, InetAddress)
+     *   void joinServer(UUID, String, String)
+     *   ProfileResult fetchProfile(UUID, boolean)
+     *   Property getPackedTextures(GameProfile)
+     *   MinecraftProfileTextures unpackTextures(Property)
+     *   String getSecurePropertyValue(Property)
+     * com.mojang.authlib.services.ProfileResult（record，1 参 / 2 参构造）
+     * com.mojang.authlib.GameProfile（record，3 参 / 2 参构造）
+     * net.minecraft.server.Services（record，组件 sessionService 即上述接口）
+     * </pre></p>
+     */
+    private static final String[] SESSION_SERVICE_NAMES = {
+            "com.mojang.authlib.minecraft.SessionService",           // authlib 10.x / MC 26.3+
+            "com.mojang.authlib.minecraft.MinecraftSessionService"   // authlib ≤ 7.x / MC ≤ 26.2
+    };
 
     private static final ConcurrentMap<String, Object> CACHE = new ConcurrentHashMap<String, Object>();
+    /** 「该类型是否声明了 hasJoinedServer」的缓存，供结构反推使用。 */
+    private static final ConcurrentMap<Class<?>, Boolean> HAS_JOINED_CACHE
+            = new ConcurrentHashMap<Class<?>, Boolean>();
     private static final ConcurrentMap<String, Boolean> WARNED = new ConcurrentHashMap<String, Boolean>();
 
     /** 会话服务所在的「槽位」，安装/卸载都靠它。 */
@@ -109,19 +139,181 @@ public final class ServerBridge {
         }
     }
 
-    /** authlib 的 {@code MinecraftSessionService} 接口。 */
+    /**
+     * authlib 的会话服务接口。
+     *
+     * <p>先按候选名找（{@code SessionService} / {@code MinecraftSessionService}）；
+     * 名字全不命中时（Mojang 以后又改名），退回<b>按结构找</b>：从服务端实际持有的
+     * 对象反推 —— 谁声明了 {@code hasJoinedServer}，谁就是我们要代理的接口。
+     * 这样即使类名再变一次，插件也不会又变成「结构异常」。</p>
+     */
     public static Class<?> sessionServiceClass() {
         Object cached = CACHE.get("serviceClass");
         if (cached instanceof Class) {
             return (Class<?>) cached;
         }
-        Class<?> c = Reflect.findClass(SESSION_SERVICE_CLASS);
+        Class<?> c = Reflect.findClass(SESSION_SERVICE_NAMES);
+        if (c == null) {
+            c = discoverSessionServiceClass();
+            if (c != null) {
+                warnOnce("serviceClassStructural", "按名字找不到会话服务接口（" + describeSessionServiceNames()
+                        + "），已按服务端结构自动识别为 " + c.getName() + "。");
+            }
+        }
         if (c != null) {
             CACHE.put("serviceClass", c);
         } else {
-            warnOnce("serviceClass", "找不到 " + SESSION_SERVICE_CLASS + "，authlib 结构异常。");
+            warnOnce("serviceClass", "找不到会话服务接口（" + describeSessionServiceNames()
+                    + "），且无法从服务端结构反推，authlib 结构异常。");
         }
         return c;
+    }
+
+    /** 候选接口名的可读列表，只用于日志。 */
+    private static String describeSessionServiceNames() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < SESSION_SERVICE_NAMES.length; i++) {
+            if (i > 0) {
+                sb.append(" / ");
+            }
+            sb.append(SESSION_SERVICE_NAMES[i]);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 不靠类名，从服务端实例结构里反推会话服务类型。
+     *
+     * <p>思路：会话服务一定被 {@code MinecraftServer} 直接持有（老布局），或者被它的
+     * 某个容器组件持有（现代布局的 {@code Services} record）。所以扫两层字段，
+     * 谁的类型声明了 {@code hasJoinedServer}，谁就是要代理的接口。
+     * 判定用「方法存在」而不是「类名」，因此对任何一次改名都免疫。</p>
+     *
+     * @return 会话服务类型（优先接口）；推不出来返回 null
+     */
+    private static Class<?> discoverSessionServiceClass() {
+        Object nms = minecraftServer();
+        if (nms == null) {
+            return null;
+        }
+
+        // 布局一：MinecraftServer 自己就有一个声明了 hasJoinedServer 的字段。
+        Class<?> direct = findSessionFieldType(nms.getClass(), nms);
+        if (direct != null) {
+            return direct;
+        }
+
+        // 布局二：MinecraftServer -> 容器组件（Services record） -> 会话服务字段。
+        List<Field> fields = Reflect.instanceFields(nms.getClass());
+        for (int i = 0; i < fields.size(); i++) {
+            Object holder;
+            try {
+                holder = Reflect.getFieldValue(fields.get(i), nms);
+            } catch (Throwable ignore) {
+                continue;
+            }
+            if (holder == null) {
+                continue;
+            }
+            // 明显不可能是容器的值先跳过，减少无谓扫描。
+            if (holder instanceof CharSequence || holder instanceof Number
+                    || holder instanceof Boolean || holder instanceof java.util.Collection
+                    || holder instanceof java.util.Map) {
+                continue;
+            }
+            Class<?> found = findSessionFieldType(holder.getClass(), holder);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 在 {@code owner} 的实例字段里找「声明了 hasJoinedServer 的类型」。
+     *
+     * <p>先看字段的<b>声明类型</b>（正常情况就是会话服务接口，哪怕字段值为 null）；
+     * 声明类型太宽（{@code Object}）时再取运行时值看它的实际类型。</p>
+     */
+    private static Class<?> findSessionFieldType(Class<?> owner, Object instance) {
+        List<Field> fields = Reflect.instanceFields(owner);
+        for (int i = 0; i < fields.size(); i++) {
+            Field f = fields.get(i);
+            Class<?> declared = f.getType();
+            if (declaresHasJoinedServer(declared)) {
+                return preferInterface(declared);
+            }
+            if (declared != Object.class) {
+                continue;
+            }
+            Object value;
+            try {
+                value = Reflect.getFieldValue(f, instance);
+            } catch (Throwable ignore) {
+                continue;
+            }
+            if (value != null && declaresHasJoinedServer(value.getClass())) {
+                return preferInterface(value.getClass());
+            }
+        }
+        return null;
+    }
+
+    /** 某个类型（含父类/父接口）是否声明了 {@code hasJoinedServer}。 */
+    private static boolean declaresHasJoinedServer(Class<?> type) {
+        if (type == null || type.isPrimitive() || type.isArray()) {
+            return false;
+        }
+        // 结构反推会扫上百个字段，同一个类型反复调 getMethods() 太浪费；结果与类型一一对应，直接缓存。
+        Boolean cached = HAS_JOINED_CACHE.get(type);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean hit = false;
+        try {
+            Method[] methods = type.getMethods();
+            for (int i = 0; i < methods.length; i++) {
+                if (AuthlibBridge.isHasJoinedServer(methods[i])) {
+                    hit = true;
+                    break;
+                }
+            }
+        } catch (Throwable ignore) {
+            // 读不到方法就当没有
+        }
+        HAS_JOINED_CACHE.put(type, Boolean.valueOf(hit));
+        return hit;
+    }
+
+    /**
+     * 尽量返回<b>接口</b>：JDK 动态代理只能代理接口，给一个具体类过来装不上。
+     *
+     * <p>服务端在现代版本里持有的是接口类型，很少走到降级分支；真走到了（某个 fork
+     * 用具体类声明字段）就从这个类实现的接口里挑一个声明了 hasJoinedServer 的。</p>
+     */
+    private static Class<?> preferInterface(Class<?> type) {
+        if (type == null) {
+            return null;
+        }
+        if (type.isInterface()) {
+            return type;
+        }
+        java.util.List<Class<?>> chain = new java.util.ArrayList<Class<?>>();
+        Class<?> current = type;
+        while (current != null && current != Object.class) {
+            Class<?>[] itfs = current.getInterfaces();
+            for (int i = 0; i < itfs.length; i++) {
+                chain.add(itfs[i]);
+            }
+            current = current.getSuperclass();
+        }
+        for (int i = 0; i < chain.size(); i++) {
+            if (declaresHasJoinedServer(chain.get(i))) {
+                return chain.get(i);
+            }
+        }
+        // 实在没有接口就原样返回，由调用方（SessionServiceHook）判定不可代理并放弃。
+        return type;
     }
 
     // ------------------------------------------------------------------
@@ -349,8 +541,8 @@ public final class ServerBridge {
             return s;
         }
 
-        warnOnce("resolveSlot", "在 MinecraftServer 上定位不到 MinecraftSessionService，"
-                + "服务端结构可能不受支持。");
+        warnOnce("resolveSlot", "在 MinecraftServer 上定位不到会话服务字段（" + serviceClass.getName()
+                + "），服务端结构可能不受支持。");
         return null;
     }
 
@@ -593,6 +785,7 @@ public final class ServerBridge {
         try {
             Slot s = resolveSlot();
             if (s != null) {
+                sb.append(" | 会话接口 ").append(s.serviceField.getType().getSimpleName());
                 sb.append(" | 会话服务位于 ")
                         .append(s.holder.getClass().getSimpleName())
                         .append(s.holderIsRecord ? "(record，需整体重建)" : "(普通类，可直接改字段)");
@@ -608,6 +801,7 @@ public final class ServerBridge {
     static void resetCache() {
         CACHE.clear();
         WARNED.clear();
+        HAS_JOINED_CACHE.clear();
         slot = null;
         originalService = null;
     }

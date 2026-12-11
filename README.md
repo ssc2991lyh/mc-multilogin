@@ -32,11 +32,22 @@
 
 ```
 MC 服  MCMultiLoginCompat（本插件，load: STARTUP 尽早启用）
-  ├─ SessionServiceHook：动态代理包装 MinecraftSessionService，接管 hasJoinedServer
+  ├─ SessionServiceHook：动态代理包装会话服务接口，接管 hasJoinedServer
   │     → 正版 / 多 Yggdrasil 玩家并行验证，均通过才放行
   └─ LoginPipelineHook：Netty 登录通道注入
         → 拦截「登录阶段断开包」，把笼统错误替换为认证服务的真实原因
 ```
+
+会话服务接口在 authlib 里改过一次名，插件两个名字都认：
+
+| 服务端 | authlib | 接口全名 |
+| --- | --- | --- |
+| ≤ 26.2 | ≤ 7.x | `com.mojang.authlib.minecraft.MinecraftSessionService` |
+| **26.3+** | **10.x** | **`com.mojang.authlib.minecraft.SessionService`** |
+
+两个名字都不在时（Mojang 以后又改名），`ServerBridge` 会按结构自动识别：
+从 `MinecraftServer` 持有的对象里找「声明了 `hasJoinedServer` 的字段」，
+把它当会话服务接口用，因此不再依赖硬编码类名。
 
 验证实际怎么跑（满足任一即接管登录，都不满足则安全 fail-open）：
 
@@ -97,13 +108,33 @@ MC 服  MCMultiLoginCompat（本插件，load: STARTUP 尽早启用）
 ## 构建
 
 ```bash
-# 需要 JDK 8+（产物目标字节码 Java 8，适配 1.8 ~ 最新 Purpur）
+# 需要 JDK 8+（产物目标字节码 Java 8，适配 1.8 ~ 最新服务端）
 ./gradlew build
 # 产物：build/libs/mc-multilogin-compat-bukkit-<version>.jar
 ```
 
+没有 Gradle（或本机 `~/.gradle` 为空、wrapper 要下 100MB+）时，用等价的两条命令，
+产物与 `./gradlew build` 完全一致（同样做 Java 8 字节码校验）：
+
+```bash
+python tools/fetch-deps.py deps   # 按 POM 递归拉 paper-api/netty/gson 及其传递依赖
+python tools/build-local.py       # javac --release 8 + jar + 校验 major=52
+```
+
 将 JAR 放入服务端 `plugins/` 重启即可。首次运行自动生成
 `config.yml` / `config.json` / `renames.json`。
+
+## 更新日志
+
+### 2.1.0
+- 适配 **MC 26.3 / authlib 10.x**：会话服务接口改名为
+  `com.mojang.authlib.minecraft.SessionService`（旧名 `MinecraftSessionService` 已被删除）。
+  2.0.0 在 26.3 上会打日志「找不到 MinecraftSessionService，authlib 结构异常」并放弃接管登录。
+- 接口全名不再只认一个：先按候选名找，全不命中时按「谁声明了 `hasJoinedServer`」从
+  `MinecraftServer` 结构反推，以后再改名也能自己找到。
+- `hasJoinedServer` 返回值的构造增加 `(GameProfile, Set)` 两参兜底（单参构造消失时仍可组装）。
+- 编译目标从 paper-api `26.1.2` 抬到 `26.3.build.271`；`/multilogin status` 与启动日志
+  会打印实际使用的会话接口类型。
 
 ## 开源协议
 

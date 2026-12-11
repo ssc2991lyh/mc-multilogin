@@ -124,6 +124,9 @@ public class MultiLoginPlugin extends JavaPlugin {
 
         if (!sessionHooked) {
             getLogger().severe("会话服务代理安装失败，多账户登录兼容功能不可用。");
+            getLogger().severe("排查提示：MC 26.3 起服务端换成 authlib 10.x，会话接口由 "
+                    + "MinecraftSessionService 改名为 SessionService；本插件 2.1.0+ 已同时支持两个名字，"
+                    + "若仍看到本行请把上面那行「运行环境」发出来。");
             if (config.shutdownOnFailure()) {
                 // 服主显式要求「宁可不开服，也不要在验证没生效的情况下裸奔」。
                 getLogger().severe("shutdown-on-failure=true，正在关闭服务器。");

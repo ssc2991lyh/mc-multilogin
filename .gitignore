@@ -2,6 +2,9 @@
 **/build/
 !**/src/**/build/
 
+# 本地构建依赖缓存（tools/fetch-deps.py 下载，含传递依赖，别提交）
+/deps/
+
 # Ignore Gradle GUI config
 gradle-app.setting
 
@@ -19,3 +22,6 @@ gradle-app.setting
 .project
 # JDT-specific (Eclipse Java Development Tools)
 .classpath
+
+# 本地构建日志
+/build_log.txt

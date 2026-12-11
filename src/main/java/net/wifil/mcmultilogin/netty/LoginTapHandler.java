@@ -8,6 +8,7 @@ import io.netty.util.AttributeKey;
 import net.wifil.mcmultilogin.MultiLoginPlugin;
 import net.wifil.mcmultilogin.compat.Reflect;
 import net.wifil.mcmultilogin.compat.ServerBridge;
+import net.wifil.mcmultilogin.session.OfflineModeVerifier;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -82,6 +83,22 @@ public class LoginTapHandler extends ChannelDuplexHandler {
                 if (name != null) {
                     ctx.channel().attr(USERNAME).set(name);
                     debug("登录阶段记录玩家名: " + name);
+
+                    // ★ 离线模式兜底验证（2026-10-08 新增）。
+                    // online-mode=false 时服务器不会调 hasJoinedServer，
+                    // 会话服务代理装上了也是空转，玩家畅通无阻。
+                    // 这里主动把玩家名交给认证服务，换回正版 UUID 记在
+                    // OfflineModeVerifier 里，供后续改写 profile 使用。
+                    // online-mode=true 时这段不会生效——那时 hasJoinedServer
+                    // 会被调用，UUID 已由 LoginSessionHandler 正确写入。
+                    if (!isOnlineMode()) {
+                        try {
+                            OfflineModeVerifier.verify(name, ctx.channel().remoteAddress());
+                        } catch (Throwable vt) {
+                            // 验证异常绝不能影响登录握手，fail-open
+                            debug("离线兜底验证异常，放行: " + name);
+                        }
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -89,6 +106,23 @@ public class LoginTapHandler extends ChannelDuplexHandler {
         }
         // 务必继续传递，否则登录握手会被我们卡住。
         super.channelRead(ctx, msg);
+    }
+
+    /**
+     * 读服务端当前的 {@code online-mode}。读不到时按 true 处理
+     * （保守：那意味着有会话代理在管，我们不重复验证）。
+     */
+    private static boolean isOnlineMode() {
+        try {
+            MultiLoginPlugin plugin = MultiLoginPlugin.instance();
+            if (plugin == null) {
+                return true;
+            }
+            // 通过会话服务是否被代理来判断更可靠：装了代理说明 online-mode=true
+            return net.wifil.mcmultilogin.session.SessionServiceHook.isInstalled();
+        } catch (Throwable t) {
+            return true;
+        }
     }
 
     /**

@@ -31,6 +31,13 @@ import java.util.concurrent.ConcurrentMap;
  * PropertyMap    只有 PropertyMap(Multimap) 一个构造器（老版本才有无参构造）
  * Property       是 record，构造器 (String,String) 与 (String,String,String)
  * </pre></p>
+ *
+ * <p>authlib 10.x（MC 26.3 起）又动了两处，均已实测（authlib-10.0.77）：
+ * 接口 {@code MinecraftSessionService} 改名为 {@code SessionService}（老名字删除），
+ * {@code ProfileResult} 从 {@code yggdrasil} 包挪到 {@code services} 包
+ * （record 形态不变，仍有 1 参 / 2 参构造）。
+ * 因为本类按<b>方法</b>和<b>返回类型</b>工作、不写死任何类型名，这两处改动不需要改逻辑，
+ * 只有 {@link ServerBridge} 里「按名字找接口」那一步需要同时列出两个候选名。</p>
  */
 public final class AuthlibBridge {
 
@@ -44,6 +51,11 @@ public final class AuthlibBridge {
     private static final String[] PROPERTY_MAP_NAMES = {
             "com.mojang.authlib.properties.PropertyMap"
     };
+
+    /** 新版会话服务接口名（authlib 10.x / MC 26.3 起）。 */
+    private static final String SESSION_SERVICE_NEW = "com.mojang.authlib.minecraft.SessionService";
+    /** 旧版会话服务接口名（authlib ≤ 7.x / MC ≤ 26.2），10.x 里已被删除。 */
+    private static final String SESSION_SERVICE_OLD = "com.mojang.authlib.minecraft.MinecraftSessionService";
 
     /** 反射结果缓存：登录路径高频调用，绝不能每次都重新扫描。 */
     private static final ConcurrentMap<String, Object> CACHE = new ConcurrentHashMap<String, Object>();
@@ -194,21 +206,68 @@ public final class AuthlibBridge {
                     }
                 }
             }
-            if (ctor == null) {
-                warnOnce("resultCtor", "找不到 " + returnType.getName()
-                        + " 的单参构造器，无法构造 hasJoinedServer 返回值。");
-                return null;
+            if (ctor != null) {
+                ctor.setAccessible(true);
+                CACHE.put("resultCtor:" + returnType.getName(), ctor);
             }
-            ctor.setAccessible(true);
-            CACHE.put("resultCtor:" + returnType.getName(), ctor);
         }
 
-        try {
-            return Reflect.newInstance(ctor, profile);
-        } catch (Throwable t) {
-            warnOnce("resultNew", "构造 " + returnType.getName() + " 失败: " + t);
+        if (ctor != null) {
+            try {
+                return Reflect.newInstance(ctor, profile);
+            } catch (Throwable t) {
+                warnOnce("resultNew", "构造 " + returnType.getName() + " 失败: " + t);
+                return null;
+            }
+        }
+
+        // 情况三：单参构造也没了，退到「(GameProfile, Set)」两参构造，集合给空集。
+        // 现代 ProfileResult 正好有这两个构造器（1 参 = 空 action 集，2 参 = 显式 action 集），
+        // 万一哪天单参被删掉，走这条仍能造出等价对象（服务端并不读 actions，实测 26.3 无引用）。
+        Object twoArg = buildResultWithEmptySet(returnType, profile);
+        if (twoArg != null) {
+            return twoArg;
+        }
+
+        warnOnce("resultCtor", "找不到 " + returnType.getName()
+                + " 可用的构造器（1 参 / 2 参均失败），无法构造 hasJoinedServer 返回值。");
+        return null;
+    }
+
+    /**
+     * 用「(GameProfile, 集合)」两参构造器组装返回值，集合传空集。
+     *
+     * @return 组装成功返回对象；没有合适的构造器或构造失败返回 null
+     */
+    private static Object buildResultWithEmptySet(Class<?> returnType, Object profile) {
+        if (returnType == null || profile == null) {
             return null;
         }
+        try {
+            Constructor<?>[] all = returnType.getDeclaredConstructors();
+            for (int i = 0; i < all.length; i++) {
+                Class<?>[] params = all[i].getParameterTypes();
+                if (params.length != 2) {
+                    continue;
+                }
+                boolean firstOk = params[0].isInstance(profile) || params[0].getName().endsWith("GameProfile");
+                // 第二参要能装下空集合：Set 可赋给 Set / Collection / Iterable / Object。
+                boolean secondOk = params[1].isAssignableFrom(java.util.Set.class);
+                if (!firstOk || !secondOk) {
+                    continue;
+                }
+                all[i].setAccessible(true);
+                try {
+                    return Reflect.newInstance(all[i], profile, java.util.Collections.emptySet());
+                } catch (Throwable t) {
+                    warnOnce("resultNewTwoArg", "用两参构造 " + returnType.getName() + " 失败: " + t);
+                    return null;
+                }
+            }
+        } catch (Throwable t) {
+            warnOnce("resultNewTwoArgScan", "扫描 " + returnType.getName() + " 构造器失败: " + t);
+        }
+        return null;
     }
 
     /**
@@ -519,8 +578,26 @@ public final class AuthlibBridge {
         }
         boolean isRecord = Reflect.isRecordClass(profileClass);
         boolean has3 = findCtor(profileClass, 3) != null;
-        return "authlib=" + (isRecord ? "record 形态(7.x)" : "普通类形态(≤6.x)")
-                + (has3 ? ", GameProfile 3 参构造可用" : ", 仅 2 参构造");
+        return "authlib=" + (isRecord ? "record 形态(7.x+)" : "普通类形态(≤6.x)")
+                + (has3 ? ", GameProfile 3 参构造可用" : ", 仅 2 参构造")
+                + ", " + describeSessionApi();
+    }
+
+    /**
+     * 会话服务接口属于哪一代 authlib。
+     *
+     * <p>两个名字<b>互斥</b>：authlib 10.x 把 {@code MinecraftSessionService} 删掉、
+     * 换成 {@code SessionService}，不是并存。所以这里能直接判断出大版本，
+     * 排错时一眼就能看出「插件是不是按老名字在找」。</p>
+     */
+    private static String describeSessionApi() {
+        if (Reflect.isPresent(SESSION_SERVICE_NEW)) {
+            return "会话接口 SessionService(10.x+)";
+        }
+        if (Reflect.isPresent(SESSION_SERVICE_OLD)) {
+            return "会话接口 MinecraftSessionService(≤7.x)";
+        }
+        return "会话接口缺失";
     }
 
     private static void warnOnce(String key, String msg) {
